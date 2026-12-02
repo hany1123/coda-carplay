@@ -1,0 +1,99 @@
+name: Build Coda CarPlay IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream Coda release tag"
+        required: true
+        default: "v0.1.4"
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: macos-15
+    steps:
+      - name: Checkout patch script
+        uses: actions/checkout@v4
+
+      - name: Download official unsigned IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          mkdir -p input output
+          gh release download "$UPSTREAM_TAG" \
+            --repo Wow-CaiCai/Coda \
+            --pattern 'Coda-iOS-*.ipa' \
+            --dir input --clobber
+          ls -lh input
+
+      - name: Ensure ldid
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          ldid -v 2>&1 || true
+
+      - name: Patch Info.plist and embed CarPlay entitlement
+        run: |
+          IPA=$(find input -name 'Coda-iOS-*.ipa' -print -quit)
+          test -n "$IPA"
+          python3 patch_carplay.py \
+            --ipa "$IPA" \
+            --out "output/Coda-CarPlay-${UPSTREAM_TAG#v}.ipa" \
+            --bundle-id wow.caicai.coda.carplay \
+            --display-name "Coda CarPlay" \
+            --delegate CodaIOS.CarPlaySceneDelegate
+          ls -lh output
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+
+      - name: Verify patched IPA
+        run: |
+          set -euo pipefail
+          IPA="output/Coda-CarPlay-${UPSTREAM_TAG#v}.ipa"
+          rm -rf verify && mkdir verify
+          unzip -q "$IPA" -d verify
+          APP="verify/Payload/CodaIOS.app"
+          echo "--- Info.plist ---"
+          plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleDisplayName|UISupportsCarPlay|CarPlaySceneDelegate|MinimumOSVersion|UISceneClassName'
+          echo "--- Entitlements ---"
+          ldid -e "$APP/CodaIOS"
+          echo "--- CarPlay symbols ---"
+          strings "$APP/CodaIOS" | grep -E 'CarPlaySceneDelegate|CarPlayConnector' | head -10
+          echo "--- Archive ---"
+          unzip -l "$IPA" | tail -5
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-CarPlay-IPA
+          path: output/*.ipa
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          TAG="carplay-$UPSTREAM_TAG"
+          NOTES=$(mktemp)
+          cat > "$NOTES" <<EOF
+          Coda $UPSTREAM_TAG with CarPlay enabled for TrollStore (iOS 16.0+).
+
+          - Bundle ID: wow.caicai.coda.carplay (coexists with official Coda)
+          - Added UISupportsCarPlay + CPTemplateApplicationSceneSessionRoleApplication
+          - Embedded com.apple.developer.carplay-audio entitlement
+          - Built from upstream unsigned IPA; no source changes to Coda itself
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" output/*.ipa --clobber
+          else
+            gh release create "$TAG" --title "Coda CarPlay $UPSTREAM_TAG" \
+              --notes-file "$NOTES" output/*.ipa
+          fi
